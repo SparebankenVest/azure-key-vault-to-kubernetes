@@ -1,6 +1,6 @@
 ARG BASEIMAGE=gcr.io/distroless/static:nonroot
 ARG BASE_ALPINE=alpine:3.22.4
-ARG GO_VERSION=1.26.0
+ARG GO_VERSION=1.26.11
 
 # -------
 # Builder
@@ -42,7 +42,7 @@ LABEL org.label-schema.vendor="Sparebanken Vest"
 LABEL org.label-schema.author="Jon Arild Tørresdal"
 
 COPY --from=builder /go/src/github.com/SparebankenVest/azure-key-vault-to-kubernetes/bin/azure-key-vault-to-kubernetes/azure-keyvault-secrets-webhook /usr/local/bin/
-ENV DEBUG false
+ENV DEBUG=false
 ENTRYPOINT ["/usr/local/bin/azure-keyvault-secrets-webhook"]
 
 # ----------
@@ -62,7 +62,7 @@ LABEL org.label-schema.vendor="Sparebanken Vest"
 LABEL org.label-schema.author="Jon Arild Tørresdal"
 
 COPY --from=builder /go/src/github.com/SparebankenVest/azure-key-vault-to-kubernetes/bin/azure-key-vault-to-kubernetes/azure-keyvault-controller /usr/local/bin/
-ENV DEBUG false
+ENV DEBUG=false
 ENTRYPOINT ["/usr/local/bin/azure-keyvault-controller"]
 
 # --------
@@ -82,5 +82,5 @@ LABEL org.label-schema.vendor="Sparebanken Vest"
 LABEL org.label-schema.author="Jon Arild Tørresdal"
 
 COPY --from=builder /go/src/github.com/SparebankenVest/azure-key-vault-to-kubernetes/bin/azure-key-vault-to-kubernetes/azure-keyvault-env /usr/local/bin/
-ENV DEBUG false
+ENV DEBUG=false
 USER 65534
