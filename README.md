@@ -36,6 +36,15 @@
 
 ## Overview
 
+> [!WARNING]
+> **This project is being deprecated and will no longer receive new features.**
+>
+> We recommend migrating to an alternative like [Secrets Store CSI Driver](https://secrets-store-csi-driver.sigs.k8s.io/),
+> [External Secrets Operator](https://external-secrets.io), [Sealed Secrets](https://github.com/bitnami/sealed-secrets)
+> or [SOPS: Secrets OPerationS](https://getsops.io/).
+>
+> All of them have seen significant uptake and ecosystem support in the years since Azure Key Vault to Kubernetes was first started.
+
 Azure Key Vault to Kubernetes (akv2k8s) will make Azure Key Vault objects available to Kubernetes in two ways:
 
 * As native Kubernetes `Secret`s
@@ -61,7 +70,7 @@ For installation instructions, see documentation at https://akv2k8s.io/installat
 
 ## Credits
 
-Credit goes to Banzai Cloud for coming up with the [original idea](https://banzaicloud.com/blog/inject-secrets-into-pods-vault/) of environment injection for their [bank-vaults](https://github.com/banzaicloud/bank-vaults) solution, which they use to inject Hashicorp Vault secrets into Pods.
+Credit goes to Banzai Cloud for coming up with the original idea of environment injection for their [bank-vaults](https://bank-vaults.dev) solution, which they use to inject Hashicorp Vault secrets into Pods.
 
 ## Contributing
 
