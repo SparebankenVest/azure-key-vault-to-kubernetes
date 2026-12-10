@@ -54,6 +54,7 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
+	"time"
 	"unicode"
 )
 
@@ -72,7 +73,12 @@ const userAgent = "kubernetes-credentialprovider-acr"
 
 const dockerTokenLoginUsernameGUID = "00000000-0000-0000-0000-000000000000"
 
-var client = &http.Client{}
+var client = &http.Client{
+	Timeout: 15 * time.Second,
+	CheckRedirect: func(*http.Request, []*http.Request) error {
+		return http.ErrUseLastResponse
+	},
+}
 
 func receiveChallengeFromLoginServer(serverAddress string) (*authDirective, error) {
 	challengeURL := url.URL{
@@ -110,16 +116,15 @@ func receiveChallengeFromLoginServer(serverAddress string) (*authDirective, erro
 	}
 
 	authSections := strings.SplitN(authHeader[0], " ", 2)
-	authType := strings.ToLower(authSections[0])
+	if len(authSections) != 2 || !strings.EqualFold(authSections[0], "Bearer") {
+		return nil, errors.New("Www-Authenticate: expected a Bearer challenge")
+	}
 	var authParams *map[string]string
 	if authParams, err = parseAssignments(authSections[1]); err != nil {
 		return nil, fmt.Errorf("unable to understand the contents of Www-Authenticate header %s", authSections[1])
 	}
 
 	// verify headers
-	if !strings.EqualFold("Bearer", authType) {
-		return nil, fmt.Errorf("Www-Authenticate: expected realm: Bearer, actual: %s", authType)
-	}
 	if len((*authParams)["service"]) == 0 {
 		return nil, fmt.Errorf("Www-Authenticate: missing header \"service\"")
 	}
@@ -138,23 +143,24 @@ func performTokenExchange(
 	directive *authDirective,
 	tenant string,
 	accessToken string) (string, error) {
-	var err error
+	realmURL, err := url.Parse(directive.realm)
+	canonicalHost := strings.ToLower(strings.TrimSuffix(serverAddress, ":443"))
+	if err != nil || realmURL.Scheme != "https" || realmURL.User != nil ||
+		strings.ToLower(strings.TrimSuffix(realmURL.Host, ":443")) != canonicalHost ||
+		strings.ToLower(strings.TrimSuffix(directive.service, ":443")) != canonicalHost {
+		return "", errors.New("ACR challenge must use the registry's HTTPS origin and service")
+	}
+	endpoint := url.URL{Scheme: "https", Host: serverAddress, Path: "/oauth2/exchange"}
+	authEndpoint := endpoint.String()
 	data := url.Values{
-		"service":       []string{directive.service},
-		"grant_type":    []string{"access_token_refresh_token"},
-		"access_token":  []string{accessToken},
-		"refresh_token": []string{accessToken},
+		"service":      []string{directive.service},
+		"grant_type":   []string{"access_token"},
+		"access_token": []string{accessToken},
 	}
 
 	if tenant != "" {
 		data["tenant"] = []string{tenant}
 	}
-
-	var realmURL *url.URL
-	if realmURL, err = url.Parse(directive.realm); err != nil {
-		return "", fmt.Errorf("Www-Authenticate: invalid realm %s", directive.realm)
-	}
-	authEndpoint := fmt.Sprintf("%s://%s/oauth2/exchange", realmURL.Scheme, realmURL.Host)
 
 	datac := data.Encode()
 	var r *http.Request
@@ -188,7 +194,10 @@ func performTokenExchange(
 
 	var authResp acrAuthResponse
 	if err = json.Unmarshal(content, &authResp); err != nil {
-		return "", fmt.Errorf("Www-Authenticate: unable to read response %s", content)
+		return "", errors.New("Www-Authenticate: invalid token exchange response")
+	}
+	if authResp.RefreshToken == "" {
+		return "", errors.New("Www-Authenticate: token exchange returned no refresh token")
 	}
 
 	return authResp.RefreshToken, nil
