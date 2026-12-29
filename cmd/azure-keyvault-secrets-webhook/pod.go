@@ -26,35 +26,31 @@ import (
 	"strconv"
 	"strings"
 
-	"k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/resource"
-	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
 	"github.com/SparebankenVest/azure-key-vault-to-kubernetes/cmd/azure-keyvault-secrets-webhook/auth"
+	"github.com/SparebankenVest/azure-key-vault-to-kubernetes/pkg/akv2k8s"
 	"github.com/SparebankenVest/azure-key-vault-to-kubernetes/pkg/docker/registry"
 	"github.com/spf13/viper"
 	corev1 "k8s.io/api/core/v1"
-	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/kubernetes"
 	"k8s.io/klog/v2"
 )
 
 const (
-	authSecretVolumeName  = "akv2k8s-client-cert"
+	authSecretVolumeName  = auth.ClientCertVolume
 	keyVaultEnvVolumeName = "azure-keyvault-env"
 )
 
 type podWebHook struct {
-	clientset                 kubernetes.Interface
-	namespace                 string
-	mutationID                types.UID
-	injectorDir               string
-	authService               *auth.AuthService
-	useAuthService            bool
-	authServiceName           string
-	authServicePort           string
-	authServiceValidationPort string
-	registry                  registry.ImageRegistry
+	clientset       kubernetes.Interface
+	namespace       string
+	injectorDir     string
+	authService     *auth.AuthService
+	useAuthService  bool
+	authServiceName string
+	authServicePort string
+	registry        registry.ImageRegistry
 }
 
 // This init-container copies a program to /azure-keyvault/ and
@@ -110,7 +106,7 @@ func (p podWebHook) getInitContainers() []corev1.Container {
 	return []corev1.Container{container}
 }
 
-func (p podWebHook) getVolumes(authSecret *corev1.Secret) []corev1.Volume {
+func (p podWebHook) getVolumes(secretName string) []corev1.Volume {
 	volumes := []corev1.Volume{
 		{
 			Name: keyVaultEnvVolumeName,
@@ -122,14 +118,14 @@ func (p podWebHook) getVolumes(authSecret *corev1.Secret) []corev1.Volume {
 		},
 	}
 
-	if p.useAuthService {
+	if secretName != "" {
 		mode := int32(420)
 		volumes = append(volumes, []corev1.Volume{
 			{
 				Name: authSecretVolumeName,
 				VolumeSource: corev1.VolumeSource{
 					Secret: &corev1.SecretVolumeSource{
-						SecretName:  authSecret.Name,
+						SecretName:  secretName,
 						DefaultMode: &mode,
 					},
 				},
@@ -140,7 +136,20 @@ func (p podWebHook) getVolumes(authSecret *corev1.Secret) []corev1.Volume {
 	return volumes
 }
 
-func (p podWebHook) mutateContainers(ctx context.Context, containers []corev1.Container, podSpec *corev1.PodSpec, authServiceSecret *corev1.Secret) (bool, error) {
+func needsInjection(pod *corev1.Pod) bool {
+	for _, group := range [][]corev1.Container{pod.Spec.InitContainers, pod.Spec.Containers} {
+		for _, container := range group {
+			for _, env := range container.Env {
+				if akv2k8s.EnvReference.MatchString(env.Value) {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
+func (p podWebHook) mutateContainers(ctx context.Context, containers []corev1.Container, podSpec *corev1.PodSpec, needsCert *bool) (bool, error) {
 	mutated := false
 
 	for i, container := range containers {
@@ -150,8 +159,8 @@ func (p podWebHook) mutateContainers(ctx context.Context, containers []corev1.Co
 		var envVars []corev1.EnvVar
 		klog.InfoS("checking for env vars to inject", "container", klog.KRef(p.namespace, container.Name))
 		for _, env := range container.Env {
-			if strings.Contains(env.Value, envVarReplacementKey) {
-				klog.InfoS("found env var to inject", "env", env.Value, "container", klog.KRef(p.namespace, container.Name))
+			if akv2k8s.EnvReference.MatchString(env.Value) {
+				klog.InfoS("found env var to inject", "env", env.Name, "container", klog.KRef(p.namespace, container.Name))
 				envVars = append(envVars, env)
 			}
 
@@ -172,13 +181,24 @@ func (p podWebHook) mutateContainers(ctx context.Context, containers []corev1.Co
 			continue
 		}
 
+		seen := make(map[string]bool)
+		for _, env := range container.Env {
+			if seen[env.Name] {
+				return false, fmt.Errorf("duplicate environment name %s in injected container", env.Name)
+			}
+			seen[env.Name] = true
+			switch env.Name {
+			case "ENV_INJECTOR_ARGS_SIGNATURE", "ENV_INJECTOR_ARGS_KEY", "ENV_INJECTOR_USE_AUTH_SERVICE", "ENV_INJECTOR_POD_NAME", "ENV_INJECTOR_POD_NAMESPACE", "ENV_INJECTOR_AUTH_SERVICE", "ENV_INJECTOR_CLIENT_CERT_DIR", "ENV_INJECTOR_SKIP_ARGS_VALIDATION":
+				return false, fmt.Errorf("reserved environment name %s in injected container", env.Name)
+			}
+		}
 		autoArgs, err := getContainerCmd(ctx, p.clientset, &container, podSpec, p.namespace, p.registry)
 		if err != nil {
 			return false, fmt.Errorf("failed to get auto cmd, error: %+v", err)
 		}
 
 		autoArgsStr := strings.Join(autoArgs, " ")
-		klog.InfoS("found container arguments to use for env-injector", "cmd", autoArgsStr, "container", klog.KRef(p.namespace, container.Name))
+		klog.InfoS("found container arguments to use for env-injector", "container", klog.KRef(p.namespace, container.Name))
 
 		keys, err := p.createSigningKeys(autoArgsStr, container.Name)
 		if err != nil {
@@ -202,6 +222,7 @@ func (p podWebHook) mutateContainers(ctx context.Context, containers []corev1.Co
 		klog.V(4).InfoS("mounting volume", "volume", keyVaultEnvVolumeName, "path", p.injectorDir, "container", klog.KRef(p.namespace, container.Name))
 
 		container.Env = append(container.Env, []corev1.EnvVar{
+			{Name: "ENV_INJECTOR_SKIP_ARGS_VALIDATION", Value: "false"},
 			{
 				Name:  "ENV_INJECTOR_ARGS_SIGNATURE",
 				Value: base64.StdEncoding.EncodeToString([]byte(keys.signature)),
@@ -233,6 +254,7 @@ func (p podWebHook) mutateContainers(ctx context.Context, containers []corev1.Co
 		}...)
 
 		if useAuthService {
+			*needsCert = true
 			container.VolumeMounts = append(container.VolumeMounts, []corev1.VolumeMount{
 				{
 					Name:      authSecretVolumeName,
@@ -249,14 +271,6 @@ func (p podWebHook) mutateContainers(ctx context.Context, containers []corev1.Co
 				{
 					Name:  "ENV_INJECTOR_AUTH_SERVICE",
 					Value: fmt.Sprintf("https://%s.%s.svc:%s", p.authServiceName, p.currentNamespace(), p.authServicePort),
-				},
-				{
-					Name:  "ENV_INJECTOR_AUTH_SERVICE_VALIDATION",
-					Value: fmt.Sprintf("http://%s.%s.svc:%s", p.authServiceName, p.currentNamespace(), p.authServiceValidationPort),
-				},
-				{
-					Name:  "ENV_INJECTOR_AUTH_SERVICE_SECRET",
-					Value: authServiceSecret.Name,
 				},
 			}...)
 		}
@@ -297,48 +311,28 @@ func (p podWebHook) createSigningKeys(autoArgs string, containerName string) (*a
 }
 
 func (p podWebHook) mutatePodSpec(ctx context.Context, pod *corev1.Pod) error {
-	var authServiceSecret *corev1.Secret
-	var err error
 	podSpec := &pod.Spec
-
-	if p.useAuthService {
-		klog.InfoS("creating client certificate to use with auth service", klog.KRef(p.namespace, pod.Name))
-		authServiceSecret, err = p.authService.NewPodSecret(pod, p.namespace, p.mutationID)
-		if err != nil {
-			return err
-		}
-	}
-
-	if p.useAuthService && (len(podSpec.InitContainers) > 0 || len(podSpec.Containers) > 0) {
-		klog.InfoS("create authentication service secret", klog.KRef(p.namespace, pod.Name))
-		_, err := p.clientset.CoreV1().Secrets(p.namespace).Create(context.TODO(), authServiceSecret, metav1.CreateOptions{})
-		if err != nil {
-			if errors.IsAlreadyExists(err) {
-				_, err = p.clientset.CoreV1().Secrets(p.namespace).Update(context.TODO(), authServiceSecret, metav1.UpdateOptions{})
-				if err != nil {
-					return err
-				}
-			} else {
-				return err
-			}
-		}
-	}
-
+	var needsCert bool
 	klog.InfoS("mutate init-containers", klog.KRef(p.namespace, pod.Name))
-	initContainersMutated, err := p.mutateContainers(ctx, podSpec.InitContainers, podSpec, authServiceSecret)
+	initContainersMutated, err := p.mutateContainers(ctx, podSpec.InitContainers, podSpec, &needsCert)
 	if err != nil {
 		return err
 	}
 
 	klog.InfoS("mutate containers", klog.KRef(p.namespace, pod.Name))
-	containersMutated, err := p.mutateContainers(ctx, podSpec.Containers, podSpec, authServiceSecret)
+	containersMutated, err := p.mutateContainers(ctx, podSpec.Containers, podSpec, &needsCert)
 	if err != nil {
 		return err
 	}
 
 	if initContainersMutated || containersMutated {
+		var secretName string
+		if needsCert {
+			// Only persisted Pods have a UID suitable for garbage collection.
+			secretName = p.authService.RequestCertificate(pod, p.namespace)
+		}
 		podSpec.InitContainers = append(p.getInitContainers(), podSpec.InitContainers...)
-		podSpec.Volumes = append(podSpec.Volumes, p.getVolumes(authServiceSecret)...)
+		podSpec.Volumes = append(podSpec.Volumes, p.getVolumes(secretName)...)
 		klog.InfoS("containers mutated and pod updated with init-container and volumes", "pod", klog.KRef(p.namespace, pod.Name))
 		podsMutatedCounter.Inc()
 	} else {

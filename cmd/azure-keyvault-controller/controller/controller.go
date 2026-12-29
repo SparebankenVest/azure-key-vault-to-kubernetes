@@ -192,6 +192,7 @@ func (c *Controller) Run(stopCh <-chan struct{}) {
 		}
 	}
 
+	c.startRenewal(stopCh)
 	klog.InfoS("starting azure key vault secret queue")
 	c.akvsCrdQueue.Run(stopCh)
 

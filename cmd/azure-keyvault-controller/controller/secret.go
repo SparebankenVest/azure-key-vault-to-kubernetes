@@ -52,27 +52,21 @@ func (c *Controller) deleteKubernetesSecretValues(akvs *akv.AzureKeyVaultSecret)
 		return nil
 	}
 
-	secretData := secret.Data
-
-	data, err := c.getSecretFromKeyVault(akvs)
 	if err != nil {
 		return err
 	}
-
-	for key := range data {
-		delete(secretData, key)
+	// Kubernetes garbage-collects a sole owner's output. For a shared output
+	// only remove the deleted owner's explicit key, never a fresh Vault payload.
+	if !isOwnedBy(secret, akvs) || len(secret.OwnerReferences) == 1 {
+		return nil
 	}
-
-	newSecret, err := createNewSecretFromExistingWithUpdatedValues(akvs, secretData, secret)
-	if err != nil {
+	if err := c.authorizeOutput(secret, akvs); err != nil {
 		return err
 	}
-
+	newSecret := secret.DeepCopy()
+	delete(newSecret.Data, akvs.Spec.Output.Secret.DataKey)
 	_, err = c.kubeclientset.CoreV1().Secrets(akvs.Namespace).Update(context.TODO(), newSecret, metav1.UpdateOptions{})
-	if err != nil {
-		return err
-	}
-	return nil
+	return err
 }
 
 func (c *Controller) getOrCreateKubernetesSecret(akvs *akv.AzureKeyVaultSecret) (*corev1.Secret, error) {
@@ -104,6 +98,10 @@ func (c *Controller) getOrCreateKubernetesSecret(akvs *akv.AzureKeyVaultSecret) 
 			c.recorder.Event(secret, corev1.EventTypeNormal, SuccessSynced, MessageAzureKeyVaultSecretSynced)
 			return secret, nil
 		}
+		return nil, err
+	}
+	if err := c.authorizeOutput(secret, akvs); err != nil {
+		return nil, err
 	}
 
 	// get updated secret values from azure key vault
@@ -112,30 +110,10 @@ func (c *Controller) getOrCreateKubernetesSecret(akvs *akv.AzureKeyVaultSecret) 
 		return nil, fmt.Errorf("failed to get secret from Azure Key Vault for secret '%s'/'%s', error: %+v", akvs.Namespace, akvs.Name, err)
 	}
 
-	if secretName != secret.Name {
-		// Name of secret has changed in AzureKeyVaultSecret, so we need to delete current Secret and recreate
-		// under new name
-
-		// Only delete if this akvs is the only owner
-		if !hasMultipleOwners(secret.GetOwnerReferences()) {
-			// Delete secret
-			if err = c.kubeclientset.CoreV1().Secrets(akvs.Namespace).Delete(context.TODO(), secret.Name, metav1.DeleteOptions{}); err != nil {
-				return nil, err
-			}
-		}
-
-		// Recreate secret under new Name
-		if secret, err = c.kubeclientset.CoreV1().Secrets(akvs.Namespace).Create(context.TODO(), createNewSecret(akvs, secretValues), metav1.CreateOptions{}); err != nil {
-			return nil, err
-		}
-		c.recorder.Event(secret, corev1.EventTypeNormal, SuccessSynced, MessageAzureKeyVaultSecretSynced)
-		return secret, nil
-	}
-
 	if hasAzureKeyVaultSecretChangedForSecret(akvs, secretValues, secret) {
 		klog.InfoS("values have changed requiring update to secret", "azurekeyvaultsecret", klog.KObj(akvs), "secret", klog.KObj(secret))
 
-		updatedSecret, err := createNewSecretFromExisting(akvs, secretValues, secret)
+		updatedSecret, err := c.createNewSecretFromExisting(akvs, secretValues, secret)
 		if err != nil {
 			return nil, err
 		}
@@ -147,19 +125,6 @@ func (c *Controller) getOrCreateKubernetesSecret(akvs *akv.AzureKeyVaultSecret) 
 	}
 
 	return secret, err
-}
-
-func hasMultipleOwners(refs []metav1.OwnerReference) bool {
-	hits := 0
-	for _, ref := range refs {
-		if ref.Kind == "AzureKeyVaultSecret" {
-			hits = hits + 1
-		}
-		if hits > 1 {
-			return true
-		}
-	}
-	return false
 }
 
 // newSecret creates a new Secret for a AzureKeyVaultSecret resource. It also sets
@@ -191,81 +156,14 @@ func createNewSecret(akvs *akv.AzureKeyVaultSecret, azureSecretValues map[string
 // createNewSecretFromExisting creates a new Secret for a AzureKeyVaultSecret resource. It also sets
 // the appropriate OwnerReferences on the resource so handleObject can discover
 // the AzureKeyVaultSecret resource that 'owns' it.
-func createNewSecretFromExisting(akvs *akv.AzureKeyVaultSecret, values map[string][]byte, existingSecret *corev1.Secret) (*corev1.Secret, error) {
-	secretName := determineSecretName(akvs)
-	secretType := determineSecretType(akvs)
-
-	// if existing secret is not opaque and owned by a different akvs,
-	// we cannot update this secret, as none opaque secrets cannot have multiple owners,
-	// because they would overrite each others keys
-	if existingSecret.Type != corev1.SecretTypeOpaque {
-		if !isOwnedBy(existingSecret, akvs) {
-			controlledBy := metav1.GetControllerOf(existingSecret)
-			if controlledBy != nil {
-				return nil, fmt.Errorf("cannot update existing secret %s/%s of type %s controlled by %s, as this azurekeyvaultsecret %s would overwrite keys", existingSecret.Namespace, existingSecret.Name, existingSecret.Type, controlledBy.Name, akvs.Name)
-			}
-			return nil, fmt.Errorf("cannot update existing secret %s/%s of type %s not controlled by akv2k8s, as this azurekeyvaultsecret %s would overwrite keys", existingSecret.Namespace, existingSecret.Name, existingSecret.Type, akvs.Name)
-		}
+func (c *Controller) createNewSecretFromExisting(akvs *akv.AzureKeyVaultSecret, values map[string][]byte, existingSecret *corev1.Secret) (*corev1.Secret, error) {
+	updated := existingSecret.DeepCopy()
+	if err := c.prepareOutputUpdate(updated, akvs, sortByteValueKeys(values)); err != nil {
+		return nil, err
 	}
-
-	secretClone := existingSecret.DeepCopy()
-	ownerRefs := secretClone.GetOwnerReferences()
-
-	if !isOwnedBy(existingSecret, akvs) {
-		ownerRefs = append(ownerRefs, *newOwnerRef(akvs, schema.GroupVersionKind{
-			Group:   akv.SchemeGroupVersion.Group,
-			Version: akv.SchemeGroupVersion.Version,
-			Kind:    "AzureKeyVaultSecret",
-		}))
-	}
-
-	mergedValues := mergeValuesWithExistingSecret(values, existingSecret)
-
-	return &corev1.Secret{
-		ObjectMeta: metav1.ObjectMeta{
-			Name:            secretName,
-			Namespace:       akvs.Namespace,
-			Labels:          akvs.Labels,
-			Annotations:     akvs.Annotations,
-			OwnerReferences: ownerRefs,
-		},
-		Type: secretType,
-		Data: mergedValues,
-	}, nil
-}
-
-// updateExistingSecret creates a new Secret for a AzureKeyVaultSecret resource. It also sets
-// the appropriate OwnerReferences on the resource so handleObject can discover
-// the AzureKeyVaultSecret resource that 'owns' it.
-func createNewSecretFromExistingWithUpdatedValues(akvs *akv.AzureKeyVaultSecret, values map[string][]byte, existingSecret *corev1.Secret) (*corev1.Secret, error) {
-	secretName := determineSecretName(akvs)
-	secretType := determineSecretType(akvs)
-
-	secretClone := existingSecret.DeepCopy()
-	ownerRefs := secretClone.GetOwnerReferences()
-
-	return &corev1.Secret{
-		ObjectMeta: metav1.ObjectMeta{
-			Name:            secretName,
-			Namespace:       akvs.Namespace,
-			Labels:          akvs.Labels,
-			Annotations:     akvs.Annotations,
-			OwnerReferences: ownerRefs,
-		},
-		Type: secretType,
-		Data: values,
-	}, nil
-}
-
-func isOwnedBy(obj metav1.Object, owner metav1.Object) bool {
-	ownerRefs := obj.GetOwnerReferences()
-
-	for _, ref := range ownerRefs {
-		if ref.Kind == "AzureKeyVaultSecret" && ref.Name == owner.GetName() && ref.UID == owner.GetUID() {
-			return true
-		}
-	}
-	return false
+	updated.Type = determineSecretType(akvs)
+	updated.Data = mergeValuesWithExistingSecret(values, updated)
+	return updated, nil
 }
 
 func mergeValuesWithExistingSecret(values map[string][]byte, secret *corev1.Secret) map[string][]byte {

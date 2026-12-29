@@ -25,7 +25,7 @@ import (
 	"github.com/SparebankenVest/azure-key-vault-to-kubernetes/pkg/akv2k8s/transformers"
 	vault "github.com/SparebankenVest/azure-key-vault-to-kubernetes/pkg/azure/keyvault/client"
 	akv "github.com/SparebankenVest/azure-key-vault-to-kubernetes/pkg/k8s/apis/azurekeyvault/v2beta1"
-	yaml "gopkg.in/yaml.v2"
+	yaml "go.yaml.in/yaml/v2"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/klog/v2"
 )
@@ -226,7 +226,7 @@ func (h *azureCertificateHandler) HandleConfigMap() (map[string]string, error) {
 	values := make(map[string]string)
 	var err error
 
-	cert, err := h.vaultService.GetCertificate(&h.secretSpec.Spec.Vault, nil)
+	cert, err := h.vaultService.GetCertificate(&h.secretSpec.Spec.Vault, &vault.CertificateOptions{})
 	if err != nil {
 		return nil, err
 	}

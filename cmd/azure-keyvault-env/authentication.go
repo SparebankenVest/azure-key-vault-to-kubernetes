@@ -26,10 +26,15 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"encoding/pem"
+	"errors"
 	"fmt"
+	"io"
+	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"path"
+	"syscall"
 	"time"
 
 	"github.com/SparebankenVest/azure-key-vault-to-kubernetes/pkg/azure"
@@ -39,7 +44,9 @@ import (
 
 func createHTTPClientWithTrustedCAAndMtls(caCert, clientCert, clientKey []byte) (*http.Client, error) {
 	caCertPool := x509.NewCertPool()
-	caCertPool.AppendCertsFromPEM(caCert)
+	if !caCertPool.AppendCertsFromPEM(caCert) {
+		return nil, fmt.Errorf("invalid auth service CA certificate")
+	}
 
 	clientKeyPair, err := tls.X509KeyPair(clientCert, clientKey)
 	if err != nil {
@@ -53,6 +60,9 @@ func createHTTPClientWithTrustedCAAndMtls(caCert, clientCert, clientKey []byte) 
 
 	tlsClient := &http.Client{
 		Timeout: time.Second * 10,
+		CheckRedirect: func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
 		Transport: &http.Transport{
 			TLSClientConfig: tlsConf,
 		},
@@ -77,13 +87,7 @@ func createMtlsClient(clientCertDir string) (*http.Client, error) {
 		return nil, err
 	}
 
-	client, err := createHTTPClientWithTrustedCAAndMtls(caCert, clientCert, clientKey)
-	if err != nil {
-		klog.ErrorS(err, "failed to download ca cert")
-		os.Exit(1)
-	}
-
-	return client, nil
+	return createHTTPClientWithTrustedCAAndMtls(caCert, clientCert, clientKey)
 }
 
 func getCredentials() (azure.LegacyTokenCredential, string, error) {
@@ -99,82 +103,60 @@ func getCredentials() (azure.LegacyTokenCredential, string, error) {
 	return creds, provider.GetAzureKeyVaultDNSSuffix(), nil
 }
 
-func getCredentialsAuthService(authServiceAddress string, authServiceValidationAddress string, clientCertDir string) (azure.LegacyTokenCredential, error) {
-	startupCACert, err := os.ReadFile(path.Join(clientCertDir, "ca.crt"))
-	if err != nil {
-		return nil, err
+func getCredentialsAuthService(authServiceAddress, clientCertDir string) (azure.LegacyTokenCredential, error) {
+	endpoint, err := url.Parse(authServiceAddress)
+	if err != nil || endpoint.Scheme != "https" || endpoint.Hostname() == "" || endpoint.User != nil || endpoint.RawQuery != "" || endpoint.Fragment != "" {
+		return nil, fmt.Errorf("expected an HTTPS auth service address")
 	}
-
-	validationUrl := fmt.Sprintf("%s/auth/%s/%s?secret=%s", authServiceValidationAddress, config.namespace, config.podName, config.authServiceSecret)
-	klog.InfoS("checking if current auth service credentials are stale", "url", validationUrl)
-
-	stale := false
-	valClient := &http.Client{
-		Timeout: time.Second * 10,
-	}
-	valRes, err := valClient.Get(validationUrl)
-	if err != nil {
-		return nil, fmt.Errorf("failed to check for stale credentials: %w", err)
-	}
-	defer valRes.Body.Close()
-
-	if valRes.StatusCode == http.StatusOK {
-		klog.InfoS("auth service credentials ok", "url", validationUrl)
-	} else if valRes.StatusCode == http.StatusCreated {
-		klog.InfoS("auth service credentials were stale, but now updated - expect some time before the pod gets updated with the new secret", "url", validationUrl)
-		stale = true
-	} else {
-		klog.ErrorS(nil, "failed to validate credentials", "url", validationUrl, "status", valRes.Status, "statusCode", valRes.StatusCode)
-		return nil, fmt.Errorf("failed to validate credentials, got http status code %v", valRes.StatusCode)
-	}
-
-	if stale {
-		klog.InfoS("checking for updated credentials", "retryTimes", 20)
-		err = retry(20, time.Second*5, func() error {
-			currentCACert, err := os.ReadFile(path.Join(clientCertDir, "ca.crt"))
-			if err != nil {
-				return err
-			}
-
-			if string(startupCACert) == string(currentCACert) {
-				return fmt.Errorf("credentials are still stale")
-			}
-
-			klog.InfoS("credentials updated - good to go!")
-			return nil
-		})
-
-		if err != nil {
-			return nil, fmt.Errorf("credentials was never updated, failedTimes: %v, err: %w", 20, err)
-		}
-	}
-
 	client, err := createMtlsClient(clientCertDir)
 	if err != nil {
 		return nil, fmt.Errorf("failed to create mtls http client, err: %w", err)
 	}
 
-	url := fmt.Sprintf("%s/auth/%s/%s", authServiceAddress, config.namespace, config.podName)
-	klog.InfoS("requesting azure key vault oauth token", "url", url)
+	endpoint = endpoint.JoinPath("auth", config.namespace, config.podName)
+	klog.InfoS("requesting azure key vault oauth token")
 
-	res, err := client.Get(url)
+	defer client.CloseIdleConnections()
+	var res *http.Response
+	// Rolling upgrades may briefly leave the Service without a ready backend.
+	// Never retry a rejected identity, TLS verification failure or redirect.
+	err = retry(config.retryTimes, time.Duration(config.waitTimeBetweenRetries)*time.Second, func() error {
+		var requestErr error
+		res, requestErr = client.Get(endpoint.String())
+		if requestErr != nil {
+			var networkErr net.Error
+			if errors.Is(requestErr, syscall.ECONNREFUSED) || errors.Is(requestErr, syscall.ECONNRESET) ||
+				errors.Is(requestErr, io.EOF) || (errors.As(requestErr, &networkErr) && networkErr.Timeout()) {
+				return requestErr
+			}
+			return stop{requestErr}
+		}
+		if res.StatusCode == http.StatusOK {
+			return nil
+		}
+		res.Body.Close()
+		statusErr := fmt.Errorf("auth service returned status %d", res.StatusCode)
+		switch res.StatusCode {
+		case http.StatusTooManyRequests, http.StatusBadGateway, http.StatusServiceUnavailable, http.StatusGatewayTimeout:
+			return statusErr
+		default:
+			return stop{statusErr}
+		}
+	})
 	if err != nil {
-		klog.ErrorS(err, "request token failed", "url", url)
 		return nil, fmt.Errorf("request token failed, err: %w", err)
 	}
 	defer res.Body.Close()
 
-	if res.StatusCode != http.StatusOK {
-		klog.ErrorS(err, "failed to get credentials", "url", url, "status", res.Status, "statusCode", res.StatusCode)
-		return nil, fmt.Errorf("request token failed with status code %v", res.StatusCode)
-	}
-
-	var creds *credentialprovider.OAuthCredentials
+	var creds credentialprovider.OAuthCredentials
 	err = json.NewDecoder(res.Body).Decode(&creds)
 	if err != nil {
 		return nil, fmt.Errorf("failed to decode body, error %w", err)
 	}
 
+	if creds.OAuthToken == "" {
+		return nil, fmt.Errorf("auth service returned an empty token")
+	}
 	klog.InfoS("successfully received oauth token")
 	return azure.NewLegacyTokenCredentialOauth(creds.OAuthToken), nil
 }

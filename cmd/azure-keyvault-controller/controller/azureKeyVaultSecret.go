@@ -21,6 +21,7 @@ package controller
 
 import (
 	"context"
+	stderrors "errors"
 	"fmt"
 
 	"github.com/SparebankenVest/azure-key-vault-to-kubernetes/pkg/akv2k8s/transformers"
@@ -156,7 +157,7 @@ func (c *Controller) syncDeletedAzureKeyVaultSecret(key string) error {
 		outputObject = cm
 	}
 
-	if !isOwnedBy(outputObject, akvs) { // checks if the object has a controllerRef set to the given owner
+	if outputObject != nil && !isOwnedBy(outputObject, akvs) {
 		msg := fmt.Sprintf(MessageResourceExists, outputObject.GetName())
 		c.recorder.Event(akvs, corev1.EventTypeWarning, ErrResourceExists, msg)
 		return fmt.Errorf("%s", msg)
@@ -198,7 +199,7 @@ func (c *Controller) syncAzureKeyVaultSecret(key string) error {
 		outputObject = cm
 	}
 
-	if !isOwnedBy(outputObject, akvs) { // checks if the object has a controllerRef set to the given owner
+	if outputObject != nil && !isOwnedBy(outputObject, akvs) {
 		msg := fmt.Sprintf(MessageResourceExists, outputObject.GetName())
 		c.recorder.Event(akvs, corev1.EventTypeWarning, ErrResourceExists, msg)
 		return fmt.Errorf("%s", msg)
@@ -241,7 +242,10 @@ func (c *Controller) syncAzureKeyVault(key string) error {
 
 			klog.InfoS("updating with recent changes from azure key vault", "azurekeyvaultsecret", klog.KObj(akvs), "secret", klog.KRef(akvs.Namespace, akvs.Spec.Output.Secret.Name))
 			existingSecret, err := c.kubeclientset.CoreV1().Secrets(akvs.Namespace).Get(context.TODO(), akvs.Spec.Output.Secret.Name, metav1.GetOptions{})
-			if err != nil {
+			if err != nil && !errors.IsNotFound(err) {
+				return err
+			}
+			if errors.IsNotFound(err) {
 				klog.Infof("existing secret %s not found, creating new secret", akvs.Spec.Output.Secret.Name)
 				newSecret := createNewSecret(akvs, secretValue)
 				secret, err := c.kubeclientset.CoreV1().Secrets(akvs.Namespace).Create(context.TODO(), newSecret, metav1.CreateOptions{})
@@ -252,7 +256,7 @@ func (c *Controller) syncAzureKeyVault(key string) error {
 				secretName = secret.Name
 				klog.InfoS("secret created", "azurekeyvaultsecret", klog.KObj(akvs), "secret", klog.KObj(secret))
 			} else {
-				updatedSecret, err := createNewSecretFromExisting(akvs, secretValue, existingSecret)
+				updatedSecret, err := c.createNewSecretFromExisting(akvs, secretValue, existingSecret)
 				if err != nil {
 					return fmt.Errorf("failed to update existing secret %s, error: %+v", akvs.Spec.Output.Secret.Name, err)
 				}
@@ -285,7 +289,10 @@ func (c *Controller) syncAzureKeyVault(key string) error {
 
 			klog.InfoS("updating with recent changes from azure key vault", "azurekeyvaultsecret", klog.KObj(akvs), "configmap", klog.KRef(akvs.Namespace, akvs.Spec.Output.ConfigMap.Name))
 			existingCm, err := c.kubeclientset.CoreV1().ConfigMaps(akvs.Namespace).Get(context.TODO(), akvs.Spec.Output.ConfigMap.Name, metav1.GetOptions{})
-			if err != nil {
+			if err != nil && !errors.IsNotFound(err) {
+				return err
+			}
+			if errors.IsNotFound(err) {
 				klog.Infof("existing configmap %s not found, creating new configmap", akvs.Spec.Output.ConfigMap.Name)
 				newCm := createNewConfigMap(akvs, cmValue)
 				cm, err := c.kubeclientset.CoreV1().ConfigMaps(akvs.Namespace).Create(context.TODO(), newCm, metav1.CreateOptions{})
@@ -295,7 +302,7 @@ func (c *Controller) syncAzureKeyVault(key string) error {
 				cmName = cm.Name
 				klog.InfoS("configmap created", "azurekeyvaultsecret", klog.KObj(akvs), "configmap", klog.KObj(cm))
 			} else {
-				updatedCm, err := createNewConfigMapFromExisting(akvs, cmValue, existingCm)
+				updatedCm, err := c.createNewConfigMapFromExisting(akvs, cmValue, existingCm)
 				if err != nil {
 					return fmt.Errorf("failed to update existing configmap %s, error: %+v", akvs.Spec.Output.ConfigMap.Name, err)
 				}
@@ -320,13 +327,14 @@ func (c *Controller) syncAzureKeyVault(key string) error {
 }
 
 func (c *Controller) deleteKubernetesValues(akvs *akv.AzureKeyVaultSecret) error {
+	var secretErr, configMapErr error
 	if c.akvsHasOutputSecret(akvs) {
-		return c.deleteKubernetesSecretValues(akvs)
+		secretErr = c.deleteKubernetesSecretValues(akvs)
 	}
 	if c.akvsHasOutputConfigMap(akvs) {
-		return c.deleteKubernetesConfigMapValues(akvs)
+		configMapErr = c.deleteKubernetesConfigMapValues(akvs)
 	}
-	return nil
+	return stderrors.Join(secretErr, configMapErr)
 }
 
 func convertToAzureKeyVaultSecret(obj interface{}) (*akv.AzureKeyVaultSecret, error) {
@@ -357,6 +365,9 @@ func (c *Controller) akvsHasOutputConfigMap(secret *akv.AzureKeyVaultSecret) boo
 }
 
 func (c *Controller) getSecretFromKeyVault(azureKeyVaultSecret *akv.AzureKeyVaultSecret) (map[string][]byte, error) {
+	if determineSecretType(azureKeyVaultSecret) == corev1.SecretTypeServiceAccountToken || azureKeyVaultSecret.Annotations[corev1.ServiceAccountNameKey] != "" {
+		return nil, fmt.Errorf("service account token outputs are not supported")
+	}
 	var secretHandler KubernetesHandler
 
 	switch azureKeyVaultSecret.Spec.Vault.Object.Type {
@@ -379,6 +390,9 @@ func (c *Controller) getSecretFromKeyVault(azureKeyVaultSecret *akv.AzureKeyVaul
 }
 
 func (c *Controller) getConfigMapFromKeyVault(azureKeyVaultSecret *akv.AzureKeyVaultSecret) (map[string]string, error) {
+	if azureKeyVaultSecret.Spec.Output.ConfigMap.Name == "kube-root-ca.crt" {
+		return nil, fmt.Errorf("the namespace root CA ConfigMap is reserved")
+	}
 	var cmHandler KubernetesHandler
 
 	switch azureKeyVaultSecret.Spec.Vault.Object.Type {

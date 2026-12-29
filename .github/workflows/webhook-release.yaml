@@ -173,7 +173,7 @@ jobs:
             TITLE="$TAG"
           fi
 
-          jq -r '.body' "$NOTES_JSON" > "$TMP_DIR/release-notes.md"
+          bash scripts/release-notes.sh "$TAG" "$NOTES_JSON" > "$TMP_DIR/release-notes.md"
           ASSETS=(dist/sbom/*.spdx.json)
           CREATE_ARGS=("$TAG" "${ASSETS[@]}" "--repo" "${GITHUB_REPOSITORY}" "--verify-tag" "--title" "$TITLE" "--notes-file" "$TMP_DIR/release-notes.md")
           if [ "$PRERELEASE" = true ]; then

@@ -1,7 +1,6 @@
 package auth
 
 import (
-	"context"
 	"crypto/tls"
 	"crypto/x509"
 	"encoding/json"
@@ -9,19 +8,17 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
-	"strings"
 	"time"
 
 	"github.com/Azure/azure-sdk-for-go/sdk/azcore/policy"
+	"github.com/SparebankenVest/azure-key-vault-to-kubernetes/pkg/akv2k8s/podcert"
 	"github.com/SparebankenVest/azure-key-vault-to-kubernetes/pkg/azure"
 	"github.com/gorilla/mux"
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/promauto"
 	"github.com/spf13/viper"
 	corev1 "k8s.io/api/core/v1"
-	"k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/kubernetes"
 	"k8s.io/klog/v2"
 )
@@ -47,6 +44,7 @@ type AuthService struct {
 	credentials   azure.LegacyTokenCredential
 	caCert        []byte
 	caKey         []byte
+	issuer        tls.Certificate
 	keyVaultScope string // Added field for configurable Key Vault scope
 }
 
@@ -104,6 +102,12 @@ func NewAuthService(kubeclient kubernetes.Interface, credentials azure.LegacyTok
 		return nil, fmt.Errorf("file %s is empty", caKeyFile)
 	}
 
+	issuer, err := podcert.LoadIssuer(caCert, caKey)
+	if err != nil {
+		return nil, fmt.Errorf("load client certificate issuer: %w", err)
+	}
+	issuerExpiry.Set(float64(issuer.Leaf.NotAfter.Unix()))
+
 	// Determine the Azure environment from environment variable
 	azureEnvStr := os.Getenv("AZURE_ENVIRONMENT")
 	if azureEnvStr == "" {
@@ -123,11 +127,17 @@ func NewAuthService(kubeclient kubernetes.Interface, credentials azure.LegacyTok
 		credentials:   credentials,
 		caCert:        caCert,
 		caKey:         caKey,
+		issuer:        issuer,
 		keyVaultScope: keyVaultScope, // Initialize the new field
 	}, nil
 }
 
 var (
+	issuerExpiry = promauto.NewGauge(prometheus.GaugeOpts{
+		Name: "akv2k8s_client_ca_expiry_timestamp_seconds",
+		Help: "Unix timestamp at which the loaded client certificate signing CA expires.",
+	})
+
 	authRequestsCounter = promauto.NewCounter(prometheus.CounterOpts{
 		Name: "akv2k8s_auth_requests_total",
 		Help: "The total number of successful auth requests",
@@ -157,7 +167,7 @@ func (a AuthService) AuthHandler(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 
-		err := authorize(a.kubeclient, pod)
+		err := a.authorizeClient(r, pod)
 
 		if err != nil {
 			klog.ErrorS(err, "failed to authorize request", "pod", pod.name, "namespace", pod.namespace)
@@ -166,15 +176,15 @@ func (a AuthService) AuthHandler(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 
-		w.Header().Set("Content-Type", "application/json; charset=UTF-8")
-		w.WriteHeader(http.StatusOK)
-		token, err := a.credentials.GetToken(context.TODO(), policy.TokenRequestOptions{Scopes: []string{a.keyVaultScope}})
+		token, err := a.credentials.GetToken(r.Context(), policy.TokenRequestOptions{Scopes: []string{a.keyVaultScope}})
 		if err != nil {
 			klog.ErrorS(err, "failed to get token", "pod", pod.name, "namespace", pod.namespace)
 			// Ensure an error response is sent to the client
 			http.Error(w, "Failed to get Azure token", http.StatusInternalServerError)
 			return // Added return to prevent further execution after error
 		}
+		w.Header().Set("Cache-Control", "no-store")
+		w.Header().Set("Content-Type", "application/json; charset=UTF-8")
 		if err := json.NewEncoder(w).Encode(map[string]string{"oauth_token": token.Token}); err != nil {
 			klog.ErrorS(err, "failed to json encode token", "pod", pod.name, "namespace", pod.namespace)
 			http.Error(w, err.Error(), http.StatusInternalServerError)
@@ -188,98 +198,18 @@ func (a AuthService) AuthHandler(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-// AuthValidateHandler validates if a pod has valid credentials for authenticating with the Auth Service.
-// If not it will issue a new Secret for the pod to use when authenticating.
+// AuthValidateHandler lets legacy clients proceed to mTLS. Plain HTTP must
+// never read or change credentials, even for clients with a stale certificate.
 func (a AuthService) AuthValidateHandler(w http.ResponseWriter, r *http.Request) {
-	if r.Method == "GET" {
-		vars := mux.Vars(r)
-		qParams := r.URL.Query()
-
-		pod := podData{
-			name:       vars["pod"],
-			namespace:  vars["namespace"],
-			authSecret: qParams.Get("secret"),
-		}
-
-		if pod.name == "" || pod.namespace == "" {
-			klog.InfoS("failed to parse url parameters", "pod", pod.name, "namespace", pod.namespace)
-			http.Error(w, "", http.StatusBadRequest)
-			return
-		}
-
-		if pod.authSecret == "" {
-			klog.InfoS("failed to parse query parameters", "secret", pod.authSecret, "pod", pod.name, "namespace", pod.namespace)
-			http.Error(w, "", http.StatusBadRequest)
-			return
-		}
-
-		err := authorize(a.kubeclient, pod)
-		if err != nil {
-			klog.ErrorS(err, "failed to authorize request", "pod", pod.name, "namespace", pod.namespace)
-			http.Error(w, "", http.StatusForbidden)
-			return
-		}
-
-		runningPod, err := a.kubeclient.CoreV1().Pods(pod.namespace).Get(context.TODO(), pod.name, metav1.GetOptions{})
-		if err != nil {
-			klog.ErrorS(err, "failed to read pod", "pod", pod.name, "namespace", pod.namespace)
-			http.Error(w, "", http.StatusBadRequest)
-			return
-		}
-
-		uid := types.UID(pod.name)
-		newSecret, err := a.NewPodSecret(runningPod, pod.namespace, uid)
-		if err != nil {
-			klog.ErrorS(err, "failed to create secret", "pod", pod.name, "namespace", pod.namespace)
-			http.Error(w, "", http.StatusBadRequest)
-			return
-		}
-		// set secret name explicit, and not use generated name
-		newSecret.Name = pod.authSecret
-
-		notFound := false
-		secret, err := a.kubeclient.CoreV1().Secrets(pod.namespace).Get(context.TODO(), pod.authSecret, metav1.GetOptions{})
-		if err != nil {
-			if errors.IsNotFound(err) {
-				notFound = true
-				klog.InfoS("secret not found", "secret", pod.authSecret, "namespace", pod.namespace)
-			} else {
-				klog.ErrorS(err, "failed to read secret", "secret", pod.authSecret, "namespace", pod.namespace)
-				http.Error(w, "", http.StatusBadRequest)
-				return
-			}
-		}
-
-		if notFound {
-			_, err = a.kubeclient.CoreV1().Secrets(pod.namespace).Create(context.TODO(), newSecret, metav1.CreateOptions{})
-			if err != nil {
-				klog.ErrorS(err, "failed to create secret", "pod", pod.name, "namespace", pod.namespace)
-				http.Error(w, "", http.StatusInternalServerError)
-				return
-			}
-			w.WriteHeader(http.StatusCreated)
-		} else if string(secret.Data["ca.crt"]) == string(a.caCert) {
-			w.WriteHeader(http.StatusOK)
-		} else {
-			_, err = a.kubeclient.CoreV1().Secrets(pod.namespace).Update(context.TODO(), newSecret, metav1.UpdateOptions{})
-			if err != nil {
-				klog.ErrorS(err, "failed to update secret", "pod", pod.name, "namespace", pod.namespace)
-				http.Error(w, "", http.StatusInternalServerError)
-				return
-			}
-			w.WriteHeader(http.StatusCreated)
-		}
-	} else {
-		klog.InfoS("invalid request method")
+	if r.Method != http.MethodGet {
 		http.Error(w, "Invalid request method", http.StatusMethodNotAllowed)
+		return
 	}
+	w.WriteHeader(http.StatusOK)
 }
 
-// NewPodSecret creates a new Kubernetes Secret with a client certificate needed for authenticating with the AuthService
-func (a AuthService) NewPodSecret(pod *corev1.Pod, namespace string, mutationID types.UID) (*corev1.Secret, error) {
-	// Create secret containing CA cert and mTLS credentials
-
-	clientCert, err := generateClientCert(mutationID, 24, a.caCert, a.caKey)
+func (a AuthService) newPodSecret(pod *corev1.Pod, name string) (*corev1.Secret, error) {
+	clientCert, err := podcert.Issue(pod.UID, a.caCert, a.issuer)
 	if err != nil {
 		return nil, err
 	}
@@ -290,26 +220,13 @@ func (a AuthService) NewPodSecret(pod *corev1.Pod, namespace string, mutationID 
 		"tls.key": clientCert.Key,
 	}
 
-	name := pod.GetName()
-	ownerReferences := pod.GetOwnerReferences()
-	if name == "" {
-		if len(ownerReferences) > 0 {
-			if strings.Contains(ownerReferences[0].Name, "-") {
-				generateNameSlice := strings.Split(ownerReferences[0].Name, "-")
-				name = strings.Join(generateNameSlice[:len(generateNameSlice)-1], "-")
-			} else {
-				name = ownerReferences[0].Name
-			}
-		} else {
-			name = pod.GetGenerateName()
-		}
-	}
-
 	secret := &corev1.Secret{
 		ObjectMeta: metav1.ObjectMeta{
-			Name:            fmt.Sprintf("akv2k8s-%s", name),
-			Namespace:       namespace,
-			OwnerReferences: ownerReferences,
+			Name:      name,
+			Namespace: pod.Namespace,
+			OwnerReferences: []metav1.OwnerReference{{
+				APIVersion: "v1", Kind: "Pod", Name: pod.Name, UID: pod.UID,
+			}},
 		},
 		Type: corev1.SecretTypeTLS,
 		Data: value,

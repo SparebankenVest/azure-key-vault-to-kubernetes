@@ -19,11 +19,12 @@ package registry
 
 import (
 	"context"
-	"crypto/tls"
 	"fmt"
 	"io"
 	"net/http"
+	"os"
 	"strings"
+	"time"
 
 	"github.com/SparebankenVest/azure-key-vault-to-kubernetes/pkg/azure/credentialprovider"
 	ecr "github.com/awslabs/amazon-ecr-credential-helper/ecr-login"
@@ -33,10 +34,10 @@ import (
 	v1 "github.com/google/go-containerregistry/pkg/v1"
 	"github.com/google/go-containerregistry/pkg/v1/google"
 	"github.com/google/go-containerregistry/pkg/v1/remote"
-	"github.com/patrickmn/go-cache"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/client-go/kubernetes"
 	"k8s.io/klog/v2"
+	"k8s.io/utils/lru"
 )
 
 var amazonKeychain = authn.NewKeychainFromHelper(ecr.NewECRHelper(ecr.WithLogger(io.Discard)))
@@ -52,20 +53,23 @@ type ImageRegistry interface {
 		opt ImageRegistryOptions) (*v1.Config, error)
 }
 
-type ImageRegistryOptions struct {
-	SkipVerify bool
+type ImageRegistryOptions struct{}
+
+type cachedConfig struct {
+	config  *v1.Config
+	expires time.Time
 }
 
 // Registry impl
 type Registry struct {
-	imageCache         *cache.Cache
+	imageCache         *lru.Cache
 	credentialProvider credentialprovider.CredentialProvider
 }
 
 // NewRegistry creates and initializes registry
 func NewRegistry(credentialProvider credentialprovider.CredentialProvider) ImageRegistry {
 	return &Registry{
-		imageCache:         cache.New(cache.NoExpiration, cache.NoExpiration),
+		imageCache:         lru.New(512),
 		credentialProvider: credentialProvider,
 	}
 }
@@ -94,10 +98,14 @@ func (r *Registry) GetImageConfig(
 		return nil, fmt.Errorf("failed to parse image reference: %w", err)
 	}
 	allowToCache := isAllowedToCache(container, ref)
+	cacheKey := namespace + "\x00" + podSpec.ServiceAccountName + "\x00" + container.Image
+	for _, secret := range podSpec.ImagePullSecrets {
+		cacheKey += "\x00" + secret.Name
+	}
 	if allowToCache {
-		if imageConfig, cacheHit := r.imageCache.Get(container.Image); cacheHit {
+		if imageConfig, cacheHit := r.imageCache.Get(cacheKey); cacheHit && time.Now().Before(imageConfig.(cachedConfig).expires) {
 			klog.InfoS("found image in cache", "image", container.Image)
-			return imageConfig.(*v1.Config), nil
+			return imageConfig.(cachedConfig).config, nil
 		}
 	}
 
@@ -114,18 +122,30 @@ func (r *Registry) GetImageConfig(
 		return nil, fmt.Errorf("failed to get remote options: %w", err)
 	}
 
-	imageConfig, err := getImageConfig(ref, remoteOptions)
+	imageConfig, err := getImageConfig(ref, append(remoteOptions, remote.WithContext(ctx)))
 	if imageConfig != nil && allowToCache {
-		r.imageCache.Set(container.Image, imageConfig, cache.DefaultExpiration)
+		r.imageCache.Add(cacheKey, cachedConfig{imageConfig, time.Now().Add(5 * time.Minute)})
 	}
 
 	return imageConfig, err
 }
 
-// getContainerRegistryRemoteOptions get container registry remote option
+func trustedRegistry(host string) bool {
+	for _, allowed := range strings.Split(os.Getenv("AKV2K8S_TRUSTED_REGISTRIES"), ",") {
+		if allowed != "" && strings.EqualFold(strings.TrimSpace(allowed), strings.TrimSuffix(host, ":443")) {
+			return true
+		}
+	}
+	return false
+}
+
+// A registry chosen in a Pod spec is not permission to use webhook credentials.
 func getContainerRegistryRemoteOptions(ctx context.Context, client kubernetes.Interface, registry name.Registry, container containerInfo, opt ImageRegistryOptions, r credentialprovider.CredentialProvider) ([]remote.Option, error) {
 	host := registry.RegistryStr()
 	klog.InfoS("using registry", "imageRegistry", host)
+	if !trustedRegistry(host) {
+		return []remote.Option{remote.WithAuth(authn.Anonymous), remote.WithTransport(acrTransport{host: host, inner: remote.DefaultTransport})}, nil
+	}
 
 	if r != nil {
 		dockerConfigEntry, err := r.GetAcrCredentials(host)
@@ -155,12 +175,6 @@ func getContainerRegistryRemoteOptions(ctx context.Context, client kubernetes.In
 		remote.WithAuthFromKeychain(authn.NewMultiKeychain(kubeKeychain, authn.DefaultKeychain, google.Keychain, amazonKeychain)),
 	}
 
-	if opt.SkipVerify {
-		tr := &http.Transport{
-			TLSClientConfig: &tls.Config{InsecureSkipVerify: true}, // nolint:gosec
-		}
-		options = append(options, remote.WithTransport(tr))
-	}
 	return options, nil
 }
 
@@ -197,7 +211,7 @@ func getImageConfig(ref name.Reference, options []remote.Option) (*v1.Config, er
 		return nil, fmt.Errorf("cannot extract config file of image: %w", err)
 	}
 
-	return &configFile.Config, nil
+	return &v1.Config{Entrypoint: configFile.Config.Entrypoint, Cmd: configFile.Config.Cmd}, nil
 }
 
 // containerInfo keeps information retrieved from POD based container definition
