@@ -123,11 +123,10 @@ func TestMultipleContainersInPod(t *testing.T) {
 	podData := podData{
 		name:      "test",
 		namespace: "test",
-		token:     "asfasdasf",
 	}
 
 	f.initAuthorization()
-	err := authorize(f.kubeclient, podData)
+	_, err := authorizedPod(context.Background(), f.kubeclient, podData)
 
 	if err != nil {
 		t.Error(err)

@@ -102,6 +102,11 @@ var config azureKeyVaultConfig
 var params cmdParams
 
 var (
+	podMutationDuration = promauto.NewHistogram(prometheus.HistogramOpts{
+		Name: "akv2k8s_pod_mutation_duration_seconds",
+		Help: "Time spent mutating a Pod inside the admission webhook.",
+	})
+
 	podsMutatedCounter = promauto.NewCounter(prometheus.CounterOpts{
 		Name: "akv2k8s_pod_mutations_total",
 		Help: "The total number of pods mutated",
@@ -128,8 +133,6 @@ var (
 	})
 )
 
-const envVarReplacementKey = "@azurekeyvault"
-
 func vaultSecretsMutator(ctx context.Context, obj metav1.Object) (bool, error) {
 	req := whcontext.GetAdmissionRequest(ctx)
 	var pod *corev1.Pod
@@ -143,21 +146,28 @@ func vaultSecretsMutator(ctx context.Context, obj metav1.Object) (bool, error) {
 	}
 
 	podsInspectedCounter.Inc()
-
-	wh := podWebHook{
-		clientset:                 config.kubeClient,
-		namespace:                 req.Namespace,
-		mutationID:                req.UID,
-		injectorDir:               config.injectorDir,
-		useAuthService:            config.useAuthService,
-		authServiceName:           config.authServiceName,
-		authServicePort:           config.mtlsPortExternal,
-		authServiceValidationPort: config.httpPortExternal,
-		authService:               config.authService,
-		registry:                  config.registry,
+	defer prometheus.NewTimer(podMutationDuration).ObserveDuration()
+	if req.Namespace == "" || (pod.Namespace != "" && pod.Namespace != req.Namespace) {
+		return false, fmt.Errorf("invalid admission namespace")
+	}
+	if config.useAuthService && needsInjection(pod) {
+		if err := auth.CheckNamespace(ctx, config.kubeClient, req.Namespace); err != nil {
+			return false, err
+		}
 	}
 
-	err := wh.mutatePodSpec(context.Background(), pod)
+	wh := podWebHook{
+		clientset:       config.kubeClient,
+		namespace:       req.Namespace,
+		injectorDir:     config.injectorDir,
+		useAuthService:  config.useAuthService,
+		authServiceName: config.authServiceName,
+		authServicePort: config.mtlsPortExternal,
+		authService:     config.authService,
+		registry:        config.registry,
+	}
+
+	err := wh.mutatePodSpec(ctx, pod)
 	if err != nil {
 		klog.ErrorS(err, "failed to mutate", "pod", klog.KRef(req.Namespace, req.Name))
 		podsMutatedFailedCounter.Inc()
@@ -201,7 +211,7 @@ func initConfig() {
 	viper.SetDefault("azurekeyvault_env_image", "spvest/azure-keyvault-env:latest")
 	viper.SetDefault("docker_image_inspection_timeout", 20)
 	viper.SetDefault("docker_image_inspection_use_acs_credentials", true)
-	viper.SetDefault("auth_type", "cloudConfig")
+	viper.SetDefault("auth_type", "azureCloudConfig")
 	viper.SetDefault("use_auth_service", true)
 	viper.SetDefault("metrics_enabled", false)
 	viper.SetDefault("env_injector_exec_dir", "/azure-keyvault/")
@@ -209,7 +219,7 @@ func initConfig() {
 	viper.SetDefault("webhook_container_image_pull_policy", corev1.PullIfNotPresent)
 	viper.SetDefault("webhook_container_security_context_read_only", false)
 	viper.SetDefault("webhook_container_security_context_non_root", false)
-	viper.SetDefault("webhook_container_security_context_privileged", true)
+	viper.SetDefault("webhook_container_security_context_privileged", false)
 	viper.SetDefault("webhook_init_container_requests_cpu", "5m")
 	viper.SetDefault("webhook_init_container_requests_memory", "32Mi")
 	viper.SetDefault("webhook_init_container_limits_memory", "32Mi")
@@ -319,6 +329,10 @@ func main() {
 		}
 
 		config.authService = authService
+		if err := authService.StartCertificateController(context.Background(), os.Getenv("CERTIFICATE_WATCH_NAMESPACE")); err != nil {
+			klog.ErrorS(err, "failed to start Pod certificate controller")
+			os.Exit(1)
+		}
 	} else {
 		klog.InfoS("auth service disabled - azure key vault credentials must be provided manually for each pod", "useAuthService", false)
 	}

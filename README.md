@@ -1,5 +1,15 @@
 <p align="center"><img src="akv2k8s.png" width="300" /></p>
 <h1 align="center">Azure Key Vault to Kubernetes</h1>
+
+> [!WARNING]
+> **akv2k8s is deprecated. This is the final release from the current maintainers.**
+>
+> We will not publish further security updates, bug fixes, or new features. We are moving our own workloads to other solutions and recommend that you [plan your migration](#overview) too.
+>
+> **Upgrading an existing installation?** Read the [1.9.1 upgrade steps](CHANGELOG-1.9.md#required-upgrade-steps) before upgrading. Configure trusted registries first, then recreate injected Pods after the upgrade.
+>
+> If you want to continue developing or maintaining akv2k8s, [fork this repository](https://github.com/SparebankenVest/azure-key-vault-to-kubernetes/fork) or copy it under the [Apache License 2.0](LICENSE). You will be responsible for security fixes and releases of your version.
+
 <p align="center">
 
   <a href="https://github.com/SparebankenVest/azure-key-vault-to-kubernetes/actions">
@@ -28,24 +38,17 @@
     <img src="https://img.shields.io/docker/pulls/spvest/azure-keyvault-webhook?label=env-injector%20downloads&style=flat" alt="Docker Pulls">
   </a>
 
-<p>
+</p>
 
-<p align="center"><i>Azure Key Vault to Kubernetes (akv2k8s) makes Azure Key Vault secrets, certificates and keys available to your applications in Kubernetes, in a simple and secure way.</i></p>
+<p align="center"><i>Azure Key Vault to Kubernetes (akv2k8s) makes Azure Key Vault secrets, certificates and keys available to applications in Kubernetes.</i></p>
 
 <p align="center"><i>Documentation available at <a href="https://akv2k8s.io">https://akv2k8s.io</a>. Join our <a href="https://join.slack.com/t/akv2k8s/shared_invite/zt-lfx2qdky-SGjwN8qTfca6bdeIyk46lg">Slack Workspace</a> to ask questions to the akv2k8s community.</i></p>
 
 ## Overview
 
-> [!WARNING]
-> **This project is being deprecated and will no longer receive new features.**
->
-> We recommend migrating to an alternative like [Secrets Store CSI Driver](https://secrets-store-csi-driver.sigs.k8s.io/),
-> [External Secrets Operator](https://external-secrets.io), [Sealed Secrets](https://github.com/bitnami/sealed-secrets)
-> or [SOPS: Secrets OPerationS](https://getsops.io/).
->
-> All of them have seen significant uptake and ecosystem support in the years since Azure Key Vault to Kubernetes was first started.
+For existing deployments, consider [External Secrets Operator](https://external-secrets.io) to synchronize Kubernetes Secrets or the [Secrets Store CSI Driver](https://secrets-store-csi-driver.sigs.k8s.io/) to mount secrets as files. If you manage encrypted secrets in Git, consider [Sealed Secrets](https://github.com/bitnami/sealed-secrets) or [SOPS](https://getsops.io/).
 
-Azure Key Vault to Kubernetes (akv2k8s) will make Azure Key Vault objects available to Kubernetes in two ways:
+akv2k8s makes Azure Key Vault objects available to Kubernetes in two ways:
 
 * As native Kubernetes `Secret`s
 * As environment variables directly injected into your Container application
@@ -62,8 +65,6 @@ The goals for this project were:
 2. Make it simple, secure and low risk to transfer Azure Key Vault secrets into Kubernetes as native Kubernetes secrets
 3. Securely and transparently be able to inject Azure Key Vault secrets as environment variables to applications, without having to use native Kubernetes secrets
 
-All of these goals are met.
-
 ## Installation
 
 For installation instructions, see documentation at https://akv2k8s.io/installation/.
@@ -72,17 +73,9 @@ For installation instructions, see documentation at https://akv2k8s.io/installat
 
 Credit goes to Banzai Cloud for coming up with the original idea of environment injection for their [bank-vaults](https://bank-vaults.dev) solution, which they use to inject Hashicorp Vault secrets into Pods.
 
-## Contributing
+## Continuing development
 
-Development of Azure Key Vault for Kubernetes happens in the open on GitHub, and we encourage users to:
-
-* Send a pull request with
-  * any security issues found and fixed
-  * your new features and bug fixes
-  * updates and improvements to the documentation
-* Report issues on security or other issues you have come across
-* Help new users with issues they may encounter
-* Support the development of this project and star this repo!
+Future development must take place in an independent fork or copy. If you publish a fork, tell users where to find your releases and how to report security issues to your maintainers.
 
 **[Code of Conduct](CODE_OF_CONDUCT.md)**
 
@@ -92,7 +85,7 @@ Sparebanken Vest has adopted a Code of Conduct that we expect project participan
 
 Azure Key Vault to Kubernetes is licensed under Apache License 2.0.
 
-### Contribute to the Documentation
+### Documentation source
 
 The documentation is located in a separate repository at https://github.com/SparebankenVest/akv2k8s-website. We're using Gatsby + MDX (Markdown + JSX) to generate static docs for https://akv2k8s.io.
 
@@ -124,12 +117,3 @@ gh attestation download \
   "oci://docker.io/spvest/azure-keyvault-webhook:1.8.4-beta5" \
   --repo "SparebankenVest/azure-key-vault-to-kubernetes"
 ```
-
-## Creating a release ##
-
-* Merge relevant PRs to master
-* Wait for the builds to finish
-* Run relevant tests
-
-* When tested OK, run `make tag-all TAG=1.8.1`
-* When push/tag is OK, update helm-chart

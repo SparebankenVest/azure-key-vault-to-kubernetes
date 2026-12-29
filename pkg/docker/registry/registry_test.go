@@ -6,6 +6,15 @@ import (
 	"testing"
 )
 
+func TestTrustedRegistries(t *testing.T) {
+	t.Setenv("AKV2K8S_TRUSTED_REGISTRIES", "demo.azurecr.io, private.example:5000")
+	for host, want := range map[string]bool{"demo.azurecr.io": true, "demo.azurecr.io:443": true, "other.azurecr.io": false, "demo.azurecr.io.example": false, "private.example:5000": true, "demo.azurecr.io:5000": false} {
+		if trustedRegistry(host) != want {
+			t.Error(host)
+		}
+	}
+}
+
 func TestACRTransportKeepsCredentialTrafficOnRegistry(t *testing.T) {
 	for _, tt := range []struct {
 		name, method, url string

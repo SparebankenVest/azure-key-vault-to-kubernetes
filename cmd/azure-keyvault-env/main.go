@@ -43,18 +43,16 @@ import (
 )
 
 type injectorConfig struct {
-	namespace                    string
-	podName                      string
-	clientCertDir                string
-	retryTimes                   int
-	waitTimeBetweenRetries       int
-	useAuthService               bool
-	skipArgsValidation           bool
-	authServiceAddress           string
-	authServiceValidationAddress string
-	authServiceSecret            string
-	signatureB64                 string
-	pubKeyBase64                 string
+	namespace              string
+	podName                string
+	clientCertDir          string
+	retryTimes             int
+	waitTimeBetweenRetries int
+	useAuthService         bool
+	skipArgsValidation     bool
+	authServiceAddress     string
+	signatureB64           string
+	pubKeyBase64           string
 }
 
 var config injectorConfig
@@ -190,12 +188,10 @@ func main() {
 		useAuthService: viper.GetBool("env_injector_use_auth_service"),
 
 		// required if auth service
-		clientCertDir:                viper.GetString("env_injector_client_cert_dir"),
-		namespace:                    viper.GetString("env_injector_pod_namespace"),
-		podName:                      viper.GetString("env_injector_pod_name"),
-		authServiceAddress:           viper.GetString("env_injector_auth_service"),
-		authServiceValidationAddress: viper.GetString("env_injector_auth_service_validation"),
-		authServiceSecret:            viper.GetString("env_injector_auth_service_secret"),
+		clientCertDir:      viper.GetString("env_injector_client_cert_dir"),
+		namespace:          viper.GetString("env_injector_pod_namespace"),
+		podName:            viper.GetString("env_injector_pod_name"),
+		authServiceAddress: viper.GetString("env_injector_auth_service"),
 
 		// optional
 		retryTimes:             viper.GetInt("env_injector_retries"),
@@ -213,8 +209,6 @@ func main() {
 		requiredEnvVars["env_injector_pod_namespace"] = config.namespace
 		requiredEnvVars["env_injector_pod_name"] = config.podName
 		requiredEnvVars["env_injector_auth_service"] = config.authServiceAddress
-		requiredEnvVars["env_injector_auth_service_validation"] = config.authServiceValidationAddress
-		requiredEnvVars["env_injector_auth_service_secret"] = config.authServiceSecret
 	}
 
 	// Manual env vars
@@ -250,7 +244,6 @@ func main() {
 			validateArgsSignature(strings.Join(origArgs, " "), config.signatureB64, config.pubKeyBase64)
 		}
 
-		klog.InfoS("found original container command", "cmd", origCommand, "args", origArgs)
 	}
 
 	var creds azure.LegacyTokenCredential
@@ -262,7 +255,7 @@ func main() {
 			os.Exit(1)
 		}
 		keyVaultDNSSuffix = provider.GetAzureKeyVaultDNSSuffix()
-		creds, err = getCredentialsAuthService(config.authServiceAddress, config.authServiceValidationAddress, config.clientCertDir)
+		creds, err = getCredentialsAuthService(config.authServiceAddress, config.clientCertDir)
 		if err != nil {
 			klog.ErrorS(err, "failed to get credentials", "failedTimes", config.retryTimes)
 			os.Exit(1)
@@ -340,7 +333,7 @@ func main() {
 		}
 	}
 
-	klog.InfoS("starting process with secrets in env vars", "cmd", origCommand, "args", origArgs)
+	klog.InfoS("starting application with injected environment")
 	err = syscall.Exec(origCommand, origArgs, environ)
 	if err != nil {
 		klog.ErrorS(err, "failed to execute process", "process", origCommand)

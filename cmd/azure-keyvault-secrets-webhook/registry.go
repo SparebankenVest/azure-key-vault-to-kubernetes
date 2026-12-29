@@ -19,6 +19,7 @@ package main
 
 import (
 	"context"
+	"time"
 
 	"github.com/SparebankenVest/azure-key-vault-to-kubernetes/pkg/docker/registry"
 	corev1 "k8s.io/api/core/v1"
@@ -36,6 +37,11 @@ func getContainerCmd(ctx context.Context, clientset kubernetes.Interface, contai
 		klog.V(4).InfoS("no cmd override in kubernetes for container, checking docker image configuration for entrypoint and cmd", "image", container.Image, "container", klog.KRef(namespace, container.Name))
 
 		containerImageInspectionCounter.Inc()
+		if config.dockerImageInspectionTimeout > 0 {
+			var cancel context.CancelFunc
+			ctx, cancel = context.WithTimeout(ctx, time.Duration(config.dockerImageInspectionTimeout)*time.Second)
+			defer cancel()
+		}
 		imgConfig, err := imageRegistry.GetImageConfig(ctx, clientset, namespace, container, podSpec, registry.ImageRegistryOptions{})
 		if err != nil {
 			containerImageInspectionFailures.Inc()

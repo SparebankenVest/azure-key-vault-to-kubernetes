@@ -52,27 +52,19 @@ func (c *Controller) deleteKubernetesConfigMapValues(akvs *akv.AzureKeyVaultSecr
 		return nil
 	}
 
-	cmData := cm.Data
-
-	data, err := c.getConfigMapFromKeyVault(akvs)
 	if err != nil {
 		return err
 	}
-
-	for key := range data {
-		delete(cmData, key)
+	if !isOwnedBy(cm, akvs) || len(cm.OwnerReferences) == 1 {
+		return nil
 	}
-
-	newCM, err := createNewConfigMapFromExistingWithUpdatedValues(akvs, cmData, cm)
-	if err != nil {
+	if err := c.authorizeOutput(cm, akvs); err != nil {
 		return err
 	}
-
+	newCM := cm.DeepCopy()
+	delete(newCM.Data, akvs.Spec.Output.ConfigMap.DataKey)
 	_, err = c.kubeclientset.CoreV1().ConfigMaps(akvs.Namespace).Update(context.TODO(), newCM, metav1.UpdateOptions{})
-	if err != nil {
-		return err
-	}
-	return nil
+	return err
 }
 
 func (c *Controller) getOrCreateKubernetesConfigMap(akvs *akv.AzureKeyVaultSecret) (*corev1.ConfigMap, error) {
@@ -107,6 +99,10 @@ func (c *Controller) getOrCreateKubernetesConfigMap(akvs *akv.AzureKeyVaultSecre
 			c.recorder.Event(cm, corev1.EventTypeNormal, SuccessSynced, MessageAzureKeyVaultSecretSynced)
 			return cm, nil
 		}
+		return nil, err
+	}
+	if err := c.authorizeOutput(cm, akvs); err != nil {
+		return nil, err
 	}
 
 	// get updated secret values from azure key vault
@@ -116,29 +112,10 @@ func (c *Controller) getOrCreateKubernetesConfigMap(akvs *akv.AzureKeyVaultSecre
 		return nil, fmt.Errorf("failed to get secret from Azure Key Vault for secret '%s'/'%s', error: %+v", akvs.Namespace, akvs.Name, err)
 	}
 
-	if cmName != cm.Name {
-		// Name of configmap has changed in AzureKeyVaultSecret, so we need to delete current configmap and recreate
-		// under new name
-
-		// Only delete if this akvs is the only owner
-		if !hasMultipleOwners(cm.GetOwnerReferences()) {
-			// Delete configmap
-			if err = c.kubeclientset.CoreV1().ConfigMaps(akvs.Namespace).Delete(context.TODO(), cm.Name, metav1.DeleteOptions{}); err != nil {
-				return nil, err
-			}
-		}
-		// Recreate configmap under new Name
-		if cm, err = c.kubeclientset.CoreV1().ConfigMaps(akvs.Namespace).Create(context.TODO(), createNewConfigMap(akvs, cmValues), metav1.CreateOptions{}); err != nil {
-			return nil, err
-		}
-		c.recorder.Event(cm, corev1.EventTypeNormal, SuccessSynced, MessageAzureKeyVaultSecretSynced)
-		return cm, nil
-	}
-
 	if hasAzureKeyVaultSecretChangedForConfigMap(akvs, cmValues, cm) {
 		klog.InfoS("values have changed requiring update to configmap", "azurekeyvaultsecret", klog.KObj(akvs), "configmap", klog.KObj(cm))
 
-		updatedCM, err := createNewConfigMapFromExisting(akvs, cmValues, cm)
+		updatedCM, err := c.createNewConfigMapFromExisting(akvs, cmValues, cm)
 		if err != nil {
 			return nil, err
 		}
@@ -190,54 +167,13 @@ func newOwnerRef(owner metav1.Object, gvk schema.GroupVersionKind) *metav1.Owner
 	}
 }
 
-// updateExistingSecret creates a new Secret for a AzureKeyVaultSecret resource. It also sets
-// the appropriate OwnerReferences on the resource so handleObject can discover
-// the AzureKeyVaultSecret resource that 'owns' it.
-func createNewConfigMapFromExisting(akvs *akv.AzureKeyVaultSecret, values map[string]string, existingCM *corev1.ConfigMap) (*corev1.ConfigMap, error) {
-	cmName := determineConfigMapName(akvs)
-	cmClone := existingCM.DeepCopy()
-	ownerRefs := cmClone.GetOwnerReferences()
-
-	if !isOwnedBy(existingCM, akvs) {
-		ownerRefs = append(ownerRefs, *newOwnerRef(akvs, schema.GroupVersionKind{
-			Group:   akv.SchemeGroupVersion.Group,
-			Version: akv.SchemeGroupVersion.Version,
-			Kind:    "AzureKeyVaultSecret",
-		}))
+func (c *Controller) createNewConfigMapFromExisting(akvs *akv.AzureKeyVaultSecret, values map[string]string, existingCM *corev1.ConfigMap) (*corev1.ConfigMap, error) {
+	updated := existingCM.DeepCopy()
+	if err := c.prepareOutputUpdate(updated, akvs, sortStringValueKeys(values)); err != nil {
+		return nil, err
 	}
-
-	mergedValues := mergeValuesWithExistingConfigMap(values, existingCM)
-
-	return &corev1.ConfigMap{
-		ObjectMeta: metav1.ObjectMeta{
-			Name:            cmName,
-			Namespace:       akvs.Namespace,
-			Labels:          akvs.Labels,
-			Annotations:     akvs.Annotations,
-			OwnerReferences: ownerRefs,
-		},
-		Data: mergedValues,
-	}, nil
-}
-
-// updateExistingSecret creates a new Secret for a AzureKeyVaultSecret resource. It also sets
-// the appropriate OwnerReferences on the resource so handleObject can discover
-// the AzureKeyVaultSecret resource that 'owns' it.
-func createNewConfigMapFromExistingWithUpdatedValues(akvs *akv.AzureKeyVaultSecret, values map[string]string, existingCM *corev1.ConfigMap) (*corev1.ConfigMap, error) {
-	cmName := determineConfigMapName(akvs)
-	cmClone := existingCM.DeepCopy()
-	ownerRefs := cmClone.GetOwnerReferences()
-
-	return &corev1.ConfigMap{
-		ObjectMeta: metav1.ObjectMeta{
-			Name:            cmName,
-			Namespace:       akvs.Namespace,
-			Labels:          akvs.Labels,
-			Annotations:     akvs.Annotations,
-			OwnerReferences: ownerRefs,
-		},
-		Data: values,
-	}, nil
+	updated.Data = mergeValuesWithExistingConfigMap(values, updated)
+	return updated, nil
 }
 
 func mergeValuesWithExistingConfigMap(values map[string]string, cm *corev1.ConfigMap) map[string]string {
